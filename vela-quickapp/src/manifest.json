@@ -1,0 +1,37 @@
+{
+  "package": "com.osm.miband9",
+  "name": "OSM Map",
+  "versionName": "1.7.0",
+  "versionCode": 28,
+  "minPlatformVersion": 1000,
+  "icon": "/common/logo.png",
+  "deviceTypeList": [
+    "watch"
+  ],
+  "features": [
+    {
+      "name": "system.interconnect"
+    },
+    {
+      "name": "system.file"
+    },
+    {
+      "name": "system.brightness"
+    },
+    {
+      "name": "system.router"
+    }
+  ],
+  "config": {
+    "logLevel": "log",
+    "designWidth": 192
+  },
+  "router": {
+    "entry": "pages/index",
+    "pages": {
+      "pages/index": {
+        "component": "index"
+      }
+    }
+  }
+}

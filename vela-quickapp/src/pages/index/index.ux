@@ -1,0 +1,937 @@
+<template>
+  <stack class="root">
+    <!-- Giữ nguyên như bản 1.3.1 (bản hiện ảnh được): một khung luôn có mặt đứng đầu stack.
+         Bỏ khung này đi thì ảnh bản đồ tải xong nhưng không được vẽ ra. -->
+    <div show="{{mode === 'canvas'}}" class="map-wrap">
+      <canvas id="mapc" class="map-canvas"></canvas>
+    </div>
+
+    <!-- Ping-pong 2 thẻ <image> trong <stack> để Band 9 tạo mới khung ảnh mỗi lần cập nhật
+         mà không phải xóa ảnh cũ trước -> hết nháy đen khi tải lại vị trí. -->
+    <div class="map-wrap">
+      <image if="{{mapImage && mode === 'img' && imgKey}}" class="map-img"
+        style="width: {{imgW}}px; height: {{imgH}}px;" src="{{mapImage}}"
+        oncomplete="onImgOk" onerror="onImgErr" />
+      <image if="{{mapImage && mode === 'img' && !imgKey}}" class="map-img"
+        style="width: {{imgW}}px; height: {{imgH}}px;" src="{{mapImage}}"
+        oncomplete="onImgOk" onerror="onImgErr" />
+      <div if="{{!mapImage}}" class="placeholder">
+        <text if="{{testText}}" class="test-big">{{testText}}</text>
+        <text if="{{!testText}}" class="placeholder-title">OSM Map</text>
+        <text class="placeholder-sub">{{hintText}}</text>
+      </div>
+    </div>
+
+    <div class="overlay">
+      <div class="top-bar">
+        <div class="clock-pill">
+          <text class="clock-text">{{clockText}}</text>
+        </div>
+        <text if="{{totalDistText}}" class="route-red">{{totalDistText}}</text>
+        <text if="{{totalDurText}}" class="route-red">{{totalDurText}}</text>
+        <text if="{{turnText}}" class="turn-big">{{turnText}}</text>
+        <text if="{{streetText}}" class="turn-street">{{streetText}}</text>
+      </div>
+
+      <div class="bottom-bar">
+        <!-- Nút thoát ở góc dưới (bấm -> hiện Ở lại / Thoát) -->
+        <div class="exit-row">
+          <div if="{{!confirmExit}}" class="btn-logout" onclick="askExit">
+            <image class="logout-icon" src="/common/logout.png" onclick="askExit" />
+          </div>
+          <div if="{{confirmExit}}" class="confirm-row">
+            <div class="btn-half btn-start" onclick="stayInApp">
+              <text class="btn-label">Ở lại</text>
+            </div>
+            <div class="btn-half btn-stop" onclick="quitApp">
+              <text class="btn-label">Thoát</text>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+  </stack>
+</template>
+
+<script>
+import interconnect from '@system.interconnect'
+import file from '@system.file'
+import brightness from '@system.brightness'
+import router from '@system.router'
+
+const B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
+const B64_LOOKUP = (() => {
+  const t = new Uint8Array(128)
+  for (let i = 0; i < B64.length; i++) t[B64.charCodeAt(i)] = i
+  return t
+})()
+
+// Giải mã Base64 (không dựa vào atob vì Vela có thể không có).
+// Giải mã thẳng vào bộ đệm out từ vị trí o; trả về vị trí mới.
+// str phải có độ dài chia hết cho 4, trừ khi last = true (mảnh cuối, có thể có '=').
+function b64DecodeInto(str, out, o) {
+  let len = str.length
+  while (len > 0 && str.charAt(len - 1) === '=') len--
+  const end = o + Math.floor((len * 3) / 4)
+  for (let i = 0; i < len; i += 4) {
+    const a = B64_LOOKUP[str.charCodeAt(i)]
+    const b = B64_LOOKUP[str.charCodeAt(i + 1)]
+    const c = i + 2 < len ? B64_LOOKUP[str.charCodeAt(i + 2)] : 0
+    const d = i + 3 < len ? B64_LOOKUP[str.charCodeAt(i + 3)] : 0
+    const n = (a << 18) | (b << 12) | (c << 6) | d
+    if (o < end) out[o++] = (n >> 16) & 0xff
+    if (o < end) out[o++] = (n >> 8) & 0xff
+    if (o < end) out[o++] = n & 0xff
+  }
+  return o
+}
+
+// Đưa các mảnh đã tới theo đúng thứ tự vào bộ đệm, giải mã ngay rồi bỏ chuỗi đi.
+// Nhờ vậy không bao giờ phải giữ cả ảnh dạng chuỗi Base64 + chuỗi ghép + mảng byte cùng lúc.
+function drainChunks(rx) {
+  while (rx.pend[rx.next] !== undefined) {
+    const i = rx.next
+    const isLast = i === rx.n - 1
+    let s = rx.carry + rx.pend[i]
+    rx.pend[i] = undefined
+    if (!rx.buf) {
+      // Mảnh 0 cho biết cỡ mảnh -> ước lượng cỡ ảnh (nếu điện thoại không gửi sz)
+      const cap = rx.sz || (Math.ceil((s.length * rx.n) / 4) * 3 + 3)
+      rx.buf = new Uint8Array(cap)
+    }
+    let take = s.length
+    if (!isLast) take -= take % 4 // phần dư (<4 ký tự) để dành ghép với mảnh sau
+    rx.carry = take < s.length ? s.substring(take) : ''
+    if (take > 0) rx.o = b64DecodeInto(take < s.length ? s.substring(0, take) : s, rx.buf, rx.o)
+    rx.next = i + 1
+  }
+}
+
+export default {
+  private: {
+    mapImage: '',
+    imgKey: false,
+    zoom: 16,
+    hintText: 'Đang chờ bản đồ...',
+    clockText: '00:00',
+    totalDistText: '',
+    totalDurText: '',
+    turnText: '',
+    streetText: '',
+    testText: '',
+    imgW: 192,
+    imgH: 490,
+    mode: 'img',
+    confirmExit: false
+  },
+  // Lưu ý: các bộ đếm chẩn đoán (rx/tx/testInfo) để ở this._xxx (không reactive).
+  // Trước đây chúng nằm trong private nên MỖI mảnh 600 ký tự kích hoạt 2-3 lần cập nhật
+  // giao diện dù không hiện lên màn hình -> tốn CPU + rác bộ nhớ khi chạy lâu.
+
+  // Vuốt lần 1 -> hiện xác nhận Ở lại / Thoát; vuốt lần 2 trong 5 giây -> thoát app.
+  onBackPress() {
+    if (this._allowExit) return false
+    const now = Date.now()
+    // Một cú vuốt có thể sinh 2 sự kiện liền nhau -> bỏ qua sự kiện lặp trong 450ms
+    if (this._lastBack && now - this._lastBack < 450) return true
+    if (this.confirmExit) {
+      this.quitApp()
+      return false
+    }
+    this._lastBack = now
+    this.confirmExit = true
+    this.clearExitTimer()
+    this._exitTimer = setTimeout(() => {
+      this._exitTimer = null
+      this.confirmExit = false
+    }, 5000)
+    return true
+  },
+
+  // Nút đỏ bên phải nút START -> hỏi xác nhận trước khi thoát
+  askExit() {
+    this.clearExitTimer()
+    this.confirmExit = true
+    // Không bấm gì trong 5 giây thì quay lại hàng nút bình thường
+    this._exitTimer = setTimeout(() => {
+      this._exitTimer = null
+      this.confirmExit = false
+    }, 5000)
+  },
+
+  clearExitTimer() {
+    if (this._exitTimer) {
+      clearTimeout(this._exitTimer)
+      this._exitTimer = null
+    }
+  },
+
+  stayInApp() {
+    this.clearExitTimer()
+    this.confirmExit = false
+  },
+
+  quitApp() {
+    this.clearExitTimer()
+    this.confirmExit = false
+    this._allowExit = true
+    // Thử lần lượt các cách thoát app mà Vela hỗ trợ
+    try {
+      this.$app.exit()
+      return
+    } catch (e) {}
+    try {
+      router.back()
+    } catch (e) {}
+  },
+
+  onInit() {
+    this.keepScreenOn(true)
+    this.cleanupFiles()
+    this._clockTimer = null
+    this._conn = null
+    this._rx = null
+    this._imgPendingId = -1
+    this._testInfo = ''
+    this._rxCount = 0
+    this._txOk = 0
+    this._txErr = 0
+    this._txCode = ''
+    // Các file ảnh app đã lưu mà chưa xóa; _shownUri là ảnh đang hiện thành công
+    this._files = []
+    this._shownUri = ''
+    // Bắt đầu số thứ tự file từ giá trị khác nhau mỗi lần mở app để không trùng
+    // với file cũ mà cleanupFiles() (chạy bất đồng bộ) đang xóa dở.
+    this._imgSeq = Date.now() % 100000
+
+    // Nếu đang nhận dở mà 4s không có mảnh mới -> báo điện thoại là bị thiếu
+    this._stallTimer = setInterval(() => {
+      const rx = this._rx
+      if (rx && Date.now() - rx.at > 4000) {
+        this._rx = null
+        this._testInfo = '#' + rx.id + ' THIEU ' + rx.got + '/' + rx.n
+        this.reply({ cmd: 'ack', id: rx.id, ok: false, got: rx.got, n: rx.n, ms: Date.now() - rx.t0 })
+      }
+    }, 1000)
+
+    this.updateClock()
+    this._clockTimer = setInterval(() => {
+      this.updateClock()
+      this.keepScreenOn(true)
+    }, 15000)
+
+    try {
+      this._conn = interconnect.instance()
+      if (this._conn) {
+        this._conn.onmessage = (res) => {
+          if (!res || !res.data) return
+          // Đếm mọi gói tới được vòng (kể cả gói hỏng) để biết đường truyền có thông
+          this._rxCount = this._rxCount + 1
+          try {
+            const msg = typeof res.data === 'string' ? JSON.parse(res.data) : res.data
+            this.handleMessage(msg)
+          } catch (e) {
+            this.hintText = 'Bad data'
+          }
+        }
+        this._conn.onerror = (err) => {
+          const code = err && err.code !== undefined ? err.code : ''
+          this.hintText = code ? 'Conn err ' + code : 'Waiting phone...'
+        }
+      }
+    } catch (e) {
+      this.hintText = 'No interconnect'
+    }
+  },
+
+  onShow() {
+    this.keepScreenOn(true)
+  },
+
+  onHide() {
+    this.keepScreenOn(false)
+  },
+
+  // Giữ màn hình sáng khi đang mở app (tắt lại khi thoát app)
+  keepScreenOn(on) {
+    try {
+      brightness.setKeepScreenOn({ keepScreenOn: on, success: () => {}, fail: () => {} })
+    } catch (e) {}
+  },
+
+  onDestroy() {
+    this.keepScreenOn(false)
+    if (this._stallTimer) {
+      clearInterval(this._stallTimer)
+      this._stallTimer = null
+    }
+    if (this._clockTimer) {
+      clearInterval(this._clockTimer)
+      this._clockTimer = null
+    }
+    if (this._drawTimer) clearTimeout(this._drawTimer)
+    this.clearExitTimer()
+    this._rx = null
+  },
+
+  // Giao thức chia gói từ điện thoại:
+  //  {"t":"b","id":N,"n":count,"zoom":..,"turn":..,"dist":..}  bắt đầu ảnh mới
+  //  {"t":"c","id":N,"i":k,"d":"<base64>"}                      mảnh thứ k
+  handleMessage(msg) {
+    if (!msg) return
+    if (msg.t === 'txt') {
+      // Gói test từ nút "Gửi test" trên điện thoại
+      this.testText = '#' + msg.n
+      this.hintText = 'Test OK'
+      return
+    }
+    if (msg.t === 'ping') {
+      this._testInfo = 'ping #' + msg.id
+      this.reply({ cmd: 'ack', id: msg.id, ok: true, got: 1, n: 1, ms: 0 })
+      return
+    }
+    if (msg.t === 'show') {
+      // Test chẩn đoán: hiện ảnh nằm sẵn trong app (không truyền dữ liệu)
+      this.reply({ cmd: 'ack', id: msg.id, ok: true, got: 1, n: 1, ms: 0 })
+      this._testInfo = '#' + msg.id + ' ' + msg.src
+      this.mode = 'img'
+      this.imgW = 192
+      this.imgH = 490
+      this._imgPendingId = msg.id
+      this._imgUri = msg.src
+      this.imgKey = !this.imgKey
+      this.mapImage = msg.src
+      return
+    }
+    if (msg.t === 'nav') {
+      this.applyNavInfo(msg)
+      return
+    }
+    if (msg.t === 'b') {
+      // Bắt đầu 1 lần truyền mới (ảnh bản đồ hoặc gói test tải)
+      // Bỏ hẳn lần truyền dở trước (nếu có) để GC thu hồi bộ đệm của nó
+      this._rx = null
+      this._rx = {
+        id: msg.id, n: msg.n, got: 0, t0: Date.now(), at: Date.now(),
+        f: msg.f || 'jpg', sz: msg.sz || 0, w: msg.w || 192, h: msg.h || 490,
+        // pend: mảnh tới sớm (chưa tới lượt giải mã); next: mảnh kế tiếp cần giải mã
+        pend: {}, next: 0, carry: '', buf: null, o: 0
+      }
+      // Gói bản đồ thật (có zoom) mới cập nhật ô chỉ hướng; gói test thì không đụng tới
+      if (typeof msg.zoom === 'number') {
+        this.zoom = msg.zoom
+        this.applyNavInfo(msg)
+      }
+      this._testInfo = '#' + msg.id + ' 0/' + msg.n
+      if (!this.mapImage) this.hintText = 'Receiving 0/' + msg.n
+      return
+    }
+    if (msg.t === 'c') {
+      const rx = this._rx
+      if (!rx || rx.id !== msg.id || typeof msg.i !== 'number') return
+      if (msg.i < 0 || msg.i >= rx.n) return
+      // Mảnh đã giải mã rồi (i < next) hoặc đang chờ trong pend -> bỏ qua bản lặp
+      if (msg.i >= rx.next && rx.pend[msg.i] === undefined) {
+        rx.pend[msg.i] = msg.d || ''
+        rx.got++
+        try {
+          drainChunks(rx)
+        } catch (e) {
+          this._rx = null
+          this._testInfo = '#' + rx.id + ' DECODE ERR'
+          this.reply({ cmd: 'ack', id: rx.id, ok: false, got: rx.got, n: rx.n, ms: Date.now() - rx.t0, e: 'decode' })
+          return
+        }
+      }
+      rx.at = Date.now()
+      this._testInfo = '#' + rx.id + ' ' + rx.got + '/' + rx.n
+      if (!this.mapImage) this.hintText = 'Receiving ' + rx.got + '/' + rx.n
+      if (rx.next >= rx.n) {
+        this._rx = null
+        this.finishTransfer(rx)
+      }
+    }
+  },
+
+  // Gửi về điện thoại: thử dạng object trước, lỗi thì gửi lại dạng chuỗi JSON.
+  // Đếm tx (thành công) / err (thất bại) để hiện trên màn hình.
+  reply(obj) {
+    if (!this._conn) {
+      this._txErr = this._txErr + 1
+      this._txCode = 'noconn'
+      return
+    }
+    const ok = () => { this._txOk = this._txOk + 1 }
+    const bad = (d, code) => {
+      this._txErr = this._txErr + 1
+      this._txCode = code !== undefined ? String(code) : (d && d.code !== undefined ? String(d.code) : '?')
+    }
+    try {
+      this._conn.send({
+        data: obj,
+        success: ok,
+        fail: () => {
+          try {
+            this._conn.send({ data: JSON.stringify(obj), success: ok, fail: bad })
+          } catch (e) {
+            bad(null, 'ex')
+          }
+        }
+      })
+    } catch (e) {
+      bad(null, 'ex')
+    }
+  },
+
+  finishTransfer(rx) {
+    const ms = Date.now() - rx.t0
+    let bytes = rx.buf || new Uint8Array(0)
+    rx.buf = null
+    rx.pend = null
+    if (bytes.length !== rx.o) {
+      // Bộ đệm được cấp dư (không biết trước sz) -> chép ra mảng đúng kích thước
+      const exact = new Uint8Array(rx.o)
+      for (let i = 0; i < rx.o; i++) exact[i] = bytes[i]
+      bytes = exact
+    }
+    if (rx.sz && bytes.length !== rx.sz) {
+      this._testInfo = '#' + rx.id + ' SAI ' + bytes.length + 'B'
+      this.reply({ cmd: 'ack', id: rx.id, ok: false, got: rx.got, n: rx.n, ms: ms, e: 'len ' + bytes.length })
+      return
+    }
+    this._testInfo = '#' + rx.id + ' OK ' + ms + 'ms'
+    this.reply({ cmd: 'ack', id: rx.id, ok: true, got: rx.got, n: rx.n, ms: ms })
+    if (rx.f === 'bin') return
+    if (rx.f === 'vec') {
+      this.drawVector(rx.id, bytes)
+      return
+    }
+    this.saveImage(rx, bytes)
+  },
+
+  saveImage(rx, bytes) {
+    // Mỗi ảnh 1 tên file riêng: tránh vòng dùng lại ảnh cũ đã nhớ theo tên file.
+    // File cũ bị xóa sau khi ảnh mới hiện xong.
+    // Dọn trước các file thừa (ảnh lỗi / ảnh bị ảnh mới hơn chen ngang) để bộ nhớ trong
+    // không đầy dần khi chạy lâu. Giữ lại ảnh đang hiện và ảnh đang chờ hiện.
+    this.purgeFiles([this._shownUri, this.mapImage])
+    this._imgSeq = (this._imgSeq || 0) + 1
+    const ext = rx.f === 'png' ? 'png' : 'jpg'
+    const uri = 'internal://files/m' + this._imgSeq + '.' + ext
+    this._files.push(uri)
+    file.writeArrayBuffer({
+      uri: uri,
+      buffer: bytes,
+      success: () => {
+        bytes = null
+        // Hiện vừa toàn màn hình 192x490
+        const w = rx.w || 192
+        const h = rx.h || 490
+        this.imgW = 192
+        this.imgH = Math.round((h * 192) / w)
+        this._imgPendingId = rx.id
+        this._imgUri = uri
+        this.mode = 'img'
+        this.imgKey = !this.imgKey
+        this.mapImage = uri
+      },
+      fail: (data, code) => {
+        bytes = null
+        this.purgeFiles([this._shownUri, this.mapImage])
+        this.hintText = 'Save err ' + (code !== undefined ? code : '')
+        this.reply({ cmd: 'img', id: rx.id, ok: false, e: 'save ' + (code !== undefined ? code : '') })
+      }
+    })
+  },
+
+  onImgOk(evt) {
+    if (this._imgPendingId < 0) return
+    const id = this._imgPendingId
+    this._imgPendingId = -1
+    const d = evt && evt.detail ? evt.detail : (evt || {})
+    const size = d.width !== undefined ? d.width + 'x' + d.height : '?'
+    this._testInfo = '#' + id + ' HIEN ' + size
+    this.reply({ cmd: 'img', id: id, ok: true, d: size + ' ' + this.imgW + 'x' + this.imgH + ' ' + this.mode })
+    this._shownUri = this.mapImage
+    this.purgeFiles([this.mapImage])
+  },
+
+  // Xóa mọi file ảnh do app lưu, trừ các uri trong keep
+  purgeFiles(keep) {
+    const left = []
+    const files = this._files || []
+    for (let i = 0; i < files.length; i++) {
+      const u = files[i]
+      if (keep.indexOf(u) >= 0) {
+        left.push(u)
+        continue
+      }
+      try {
+        file.delete({ uri: u, success: () => {}, fail: () => {} })
+      } catch (e) {}
+    }
+    this._files = left
+  },
+
+  // Mở app: dọn các file ảnh còn sót lại từ lần trước
+  cleanupFiles() {
+    try {
+      file.list({
+        uri: 'internal://files/',
+        success: (data) => {
+          const list = (data && data.fileList) || []
+          for (let i = 0; i < list.length; i++) {
+            const u = list[i].uri || ''
+            if (/\/(m\d+|map\d)\.(png|jpg)$/.test(u)) {
+              file.delete({ uri: u, success: () => {}, fail: () => {} })
+            }
+          }
+        },
+        fail: () => {}
+      })
+    } catch (e) {}
+  },
+
+  onImgErr(evt) {
+    if (this._imgPendingId < 0) return
+    const id = this._imgPendingId
+    const uri = this._imgUri || ''
+    this._imgPendingId = -1
+    this._testInfo = '#' + id + ' IMG ERR (giu anh cu)'
+    // Ảnh mới lỗi -> quay lại ảnh trước, không để màn hình trống
+    const prev = this._shownUri
+    if (prev && prev !== this.mapImage) this.mapImage = prev
+    const detail = evt && evt.detail ? JSON.stringify(evt.detail) : ''
+    if (uri.indexOf('internal://') !== 0) {
+      this.reply({ cmd: 'img', id: id, ok: false, e: 'load ' + uri + ' ' + detail })
+      return
+    }
+    // Đọc lại 4 byte đầu của file để biết lỗi do file hay do khung ảnh không đọc được
+    // (chỉ đọc 4 byte, không nạp cả file vào bộ nhớ), rồi xóa file lỗi.
+    file.readArrayBuffer({
+      uri: uri,
+      position: 0,
+      length: 4,
+      success: (d) => {
+        const b = d && d.buffer ? d.buffer : null
+        const head = b && b.length > 3 ? b[0] + ',' + b[1] + ',' + b[2] + ',' + b[3] : ''
+        this.reply({ cmd: 'img', id: id, ok: false, e: 'load ' + uri + ' [' + head + '] ' + detail })
+        this.purgeFiles([this._shownUri, this.mapImage])
+      },
+      fail: (d, code) => {
+        this.reply({ cmd: 'img', id: id, ok: false, e: 'load ' + uri + ' readback fail ' + code + ' ' + detail })
+        this.purgeFiles([this._shownUri, this.mapImage])
+      }
+    })
+  },
+
+  // Vẽ bản đồ bằng canvas từ lệnh vẽ (định dạng "vec", xem TestScene.kt)
+  drawVector(id, bytes) {
+    this.mode = 'canvas'
+    this.mapImage = ''
+    // Chờ canvas hiện lên rồi mới vẽ
+    if (this._drawTimer) clearTimeout(this._drawTimer)
+    this._drawTimer = setTimeout(() => {
+      this._drawTimer = null
+      const t0 = Date.now()
+      try {
+        this.paintVector(bytes)
+        const ms = Date.now() - t0
+        this._testInfo = '#' + id + ' VE ' + ms + 'ms'
+        this.reply({ cmd: 'img', id: id, ok: true, draw: ms })
+      } catch (e) {
+        this._testInfo = '#' + id + ' VE LOI'
+        this.reply({ cmd: 'img', id: id, ok: false, e: 'canvas ' + (e && e.message ? e.message : e) })
+      }
+    }, 60)
+  },
+
+  paintVector(bytes) {
+    const el = this.$element('mapc')
+    if (!el) throw new Error('no canvas')
+    const ctx = el.getContext('2d')
+    if (!ctx) throw new Error('no ctx')
+    let p = 0
+    const u8 = () => bytes[p++]
+    const i16 = () => {
+      const v = bytes[p] | (bytes[p + 1] << 8)
+      p += 2
+      return v >= 32768 ? v - 65536 : v
+    }
+    const hex = (n) => (n < 16 ? '0' : '') + n.toString(16)
+    u8() // version
+    const w = i16()
+    const h = i16()
+    const nc = u8()
+    const pal = []
+    for (let i = 0; i < nc; i++) pal.push('#' + hex(u8()) + hex(u8()) + hex(u8()))
+    const bg = u8()
+    const CW = 192
+    const CH = 490
+    const k = Math.min(CW / w, CH / h)
+    const ox = (CW - w * k) / 2
+    const oy = (CH - h * k) / 2
+    const X = (v) => ox + v * k
+    const Y = (v) => oy + v * k
+    ctx.fillStyle = pal[bg]
+    ctx.fillRect(0, 0, CW, CH)
+    ctx.lineCap = 'round'
+    ctx.lineJoin = 'round'
+    while (p < bytes.length) {
+      const op = u8()
+      const c = pal[u8()]
+      if (op === 1) {
+        const x = i16(), y = i16(), rw = i16(), rh = i16()
+        ctx.fillStyle = c
+        ctx.fillRect(X(x), Y(y), Math.max(1, rw * k), Math.max(1, rh * k))
+      } else if (op === 2) {
+        const lw = u8()
+        const n = u8()
+        ctx.strokeStyle = c
+        ctx.lineWidth = Math.max(1, lw * k)
+        ctx.beginPath()
+        for (let i = 0; i < n; i++) {
+          const x = i16(), y = i16()
+          if (i === 0) ctx.moveTo(X(x), Y(y))
+          else ctx.lineTo(X(x), Y(y))
+        }
+        ctx.stroke()
+      } else if (op === 3) {
+        const n = u8()
+        ctx.fillStyle = c
+        ctx.beginPath()
+        for (let i = 0; i < n; i++) {
+          const x = i16(), y = i16()
+          if (i === 0) ctx.moveTo(X(x), Y(y))
+          else ctx.lineTo(X(x), Y(y))
+        }
+        ctx.closePath()
+        ctx.fill()
+      } else if (op === 4) {
+        const x = i16(), y = i16(), r = u8()
+        ctx.fillStyle = c
+        ctx.beginPath()
+        ctx.arc(X(x), Y(y), Math.max(1, r * k), 0, Math.PI * 2)
+        ctx.fill()
+      } else {
+        throw new Error('op ' + op + ' @' + (p - 2))
+      }
+    }
+  },
+
+  updateClock() {
+    const now = new Date()
+    const hh = String(now.getHours()).padStart(2, '0')
+    const mm = String(now.getMinutes()).padStart(2, '0')
+    this.clockText = hh + ':' + mm
+  },
+
+  applyNavInfo(msg) {
+    if (msg.turn && msg.turn !== 'none') {
+      this.totalDistText = msg.td || ''
+      this.totalDurText = msg.tt || ''
+      const action = this.mapTurnText(msg.turn)
+      const d = msg.dist ? String(msg.dist).replace(/\s+/g, '') : ''
+      this.turnText = d ? (d + ' ' + action) : action
+      this.streetText = msg.st ? ('vào ' + msg.st) : ''
+    } else {
+      this.totalDistText = ''
+      this.totalDurText = ''
+      this.turnText = ''
+      this.streetText = ''
+    }
+  },
+
+  mapTurnText(turn) {
+    if (turn === 'left') return 'Rẽ trái'
+    if (turn === 'slight_left') return 'Chếch trái'
+    if (turn === 'right') return 'Rẽ phải'
+    if (turn === 'slight_right') return 'Chếch phải'
+    if (turn === 'uturn') return 'Quay đầu'
+    if (turn === 'arrive') return 'Đến nơi'
+    return 'Đi thẳng'
+  }
+}
+</script>
+
+<style>
+.root {
+  width: 100%;
+  height: 100%;
+  background-color: #0b1220;
+}
+
+.map-wrap {
+  width: 100%;
+  height: 100%;
+  flex-direction: column;
+  justify-content: center;
+  align-items: center;
+}
+
+.map-canvas {
+  width: 192px;
+  height: 490px;
+}
+
+.map-img {
+  width: 192px;
+  height: 490px;
+}
+
+.test-info {
+  margin-top: 2px;
+  padding-left: 6px;
+  padding-right: 6px;
+  border-radius: 6px;
+  background-color: rgba(15, 23, 42, 0.72);
+  color: #a5f3fc;
+  font-size: 12px;
+}
+
+.placeholder {
+  width: 100%;
+  height: 100%;
+  flex-direction: column;
+  justify-content: center;
+  align-items: center;
+  padding-left: 16px;
+  padding-right: 16px;
+}
+
+.placeholder-title {
+  color: #f8fafc;
+  font-size: 24px;
+  font-weight: bold;
+}
+
+.placeholder-sub {
+  margin-top: 10px;
+  color: #94a3b8;
+  font-size: 16px;
+  text-align: center;
+}
+
+.overlay {
+  width: 100%;
+  height: 100%;
+  flex-direction: column;
+  justify-content: space-between;
+  align-items: center;
+}
+
+.top-bar {
+  width: 100%;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding-top: 16px;
+}
+
+.clock-pill {
+  padding-left: 18px;
+  padding-right: 18px;
+  padding-top: 6px;
+  padding-bottom: 6px;
+  border-radius: 20px;
+  background-color: rgba(15, 23, 42, 0.86);
+  border-width: 2px;
+  border-color: rgba(255, 255, 255, 0.45);
+}
+
+.test-big {
+  color: #22c55e;
+  font-size: 64px;
+  font-weight: bold;
+}
+
+.rx-text {
+  margin-top: 4px;
+  padding-left: 6px;
+  padding-right: 6px;
+  border-radius: 6px;
+  background-color: rgba(15, 23, 42, 0.72);
+  color: #facc15;
+  font-size: 13px;
+}
+
+.clock-text {
+  color: #ffffff;
+  font-size: 22px;
+  font-weight: bold;
+}
+
+.bottom-bar {
+  width: 100%;
+  flex-direction: column;
+  align-items: center;
+  padding-bottom: 24px;
+  padding-left: 18px;
+  padding-right: 18px;
+}
+
+.route-red {
+  margin-top: 4px;
+  color: #dc2626;
+  font-size: 20px;
+  font-weight: bold;
+  text-align: center;
+}
+
+.turn-big {
+  margin-top: 14px;
+  color: #2563eb;
+  font-size: 24px;
+  font-weight: bold;
+  text-align: center;
+}
+
+.turn-street {
+  margin-top: 2px;
+  padding-left: 8px;
+  padding-right: 8px;
+  color: #1d4ed8;
+  font-size: 16px;
+  font-weight: bold;
+  text-align: center;
+  lines: 2;
+}
+
+.exit-row {
+  width: 100%;
+  flex-direction: row;
+  justify-content: flex-end;
+  align-items: center;
+  margin-bottom: 8px;
+}
+
+
+.confirm-row {
+  width: 100%;
+  flex-direction: row;
+  justify-content: space-between;
+  align-items: center;
+}
+
+.btn-full {
+  width: 100%;
+  height: 48px;
+  border-radius: 24px;
+  flex-direction: row;
+  justify-content: center;
+  align-items: center;
+  border-width: 3px;
+  border-color: #ffffff;
+}
+
+.btn-half {
+  width: 74px;
+  height: 48px;
+  border-radius: 24px;
+  flex-direction: row;
+  justify-content: center;
+  align-items: center;
+  border-width: 3px;
+  border-color: #ffffff;
+}
+
+.btn-logout {
+  width: 48px;
+  height: 48px;
+  border-radius: 24px;
+  background-color: #dc2626;
+  border-width: 3px;
+  border-color: #ffffff;
+  justify-content: center;
+  align-items: center;
+}
+
+.logout-icon {
+  width: 24px;
+  height: 24px;
+}
+
+.btn-start {
+  background-color: #2563eb;
+}
+
+.btn-stop {
+  background-color: #dc2626;
+}
+
+.icon-play {
+  color: #ffffff;
+  font-size: 16px;
+  margin-right: 6px;
+}
+
+.icon-stop {
+  width: 14px;
+  height: 14px;
+  border-radius: 3px;
+  background-color: #ffffff;
+  margin-right: 6px;
+}
+
+.btn-label {
+  color: #ffffff;
+  font-size: 16px;
+  font-weight: bold;
+}
+
+.exit-mask {
+  width: 100%;
+  height: 100%;
+  background-color: rgba(0, 0, 0, 0.85);
+  flex-direction: column;
+  justify-content: center;
+  align-items: center;
+}
+
+.exit-box {
+  width: 170px;
+  flex-direction: column;
+  align-items: center;
+}
+
+.exit-title {
+  color: #ffffff;
+  font-size: 20px;
+  font-weight: bold;
+  text-align: center;
+}
+
+.exit-sub {
+  margin-top: 6px;
+  margin-bottom: 14px;
+  color: #94a3b8;
+  font-size: 14px;
+  text-align: center;
+}
+
+.exit-btn {
+  width: 160px;
+  height: 52px;
+  margin-top: 10px;
+  border-radius: 26px;
+  justify-content: center;
+  align-items: center;
+}
+
+.exit-stay {
+  background-color: #2563eb;
+}
+
+.exit-quit {
+  background-color: #dc2626;
+  border-width: 3px;
+  border-color: #ffffff;
+}
+
+.exit-btn-text {
+  color: #ffffff;
+  font-size: 18px;
+  font-weight: bold;
+}
+</style>

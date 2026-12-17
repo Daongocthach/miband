@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">OSM Map Mi Band 9</string>
+    <string name="btn_zoom_out">-</string>
+    <string name="btn_refresh_send">Cập nhật &amp; Gửi</string>
+    <string name="btn_zoom_in">+</string>
+    <string name="btn_send_test">Gửi test</string>
+    <string name="preview_content_desc">Ảnh xem trước bản đồ Google Maps</string>
+</resources>

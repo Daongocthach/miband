@@ -1,0 +1,9 @@
+{
+  "name": "osm-miband9",
+  "version": "1.0.0",
+  "description": "OSM Map live viewer for Xiaomi Smart Band 9",
+  "scripts": {
+    "build": "aiot build",
+    "release": "aiot release"
+  }
+}

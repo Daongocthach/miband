@@ -1,0 +1,28 @@
+__pycache__/
+*.py[cod]
+.venv/
+dist/
+build/
+*.egg-info/
+.pytest_cache/
+native/rfcomm_bridge
+.miband9.json
+*.zip
+*.log
+local.properties
+
+# OS / IDE
+.DS_Store
+.idea/
+
+# Android / Gradle
+.gradle/
+
+# Signing keys & certificates (never commit)
+signing/
+vela-quickapp/sign/
+*.pem
+*.p12
+*.jks
+*.keystore
+.env*

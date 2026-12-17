@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="primary">#2563EB</color>
+    <color name="primary_dark">#1D4ED8</color>
+    <color name="surface_bg">#F8FAFC</color>
+    <color name="card_bg">#FFFFFF</color>
+    <color name="card_bg_translucent">#F2FFFFFF</color>
+    <color name="bottom_sheet_bg">#F5FFFFFF</color>
+    <color name="inner_card_bg">#F1F5F9</color>
+    <color name="border_color">#CBD5E1</color>
+    <color name="border_subtle">#E2E8F0</color>
+    <color name="text_primary">#0F172A</color>
+    <color name="text_secondary">#64748B</color>
+    <color name="text_body">#334155</color>
+    <color name="accent_green">#0284C7</color>
+    <color name="accent_amber">#B45309</color>
+    <color name="accent_sky">#0284C7</color>
+    <color name="danger_color">#DC2626</color>
+    <color name="badge_connected_bg">#E6F9EE</color>
+    <color name="badge_connected_text">#065F46</color>
+    <color name="badge_connecting_bg">#FEF3C7</color>
+    <color name="badge_connecting_text">#92400E</color>
+    <color name="badge_disconnected_bg">#FEE2E2</color>
+    <color name="badge_disconnected_text">#991B1B</color>
+    <color name="ic_launcher_bg">#FFFFFF</color>
+</resources>
